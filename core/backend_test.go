@@ -20,6 +20,7 @@ type TestBackend struct {
 	StorageBackend
 	ListBlobsFunc           func(param *ListBlobsInput) (*ListBlobsOutput, error)
 	HeadBlobFunc            func(param *HeadBlobInput) (*HeadBlobOutput, error)
+	PutBlobFunc             func(param *PutBlobInput) (*PutBlobOutput, error)
 	MultipartBlobAddFunc    func(param *MultipartBlobAddInput) (*MultipartBlobAddOutput, error)
 	MultipartBlobCopyFunc   func(param *MultipartBlobCopyInput) (*MultipartBlobCopyOutput, error)
 	MultipartBlobCommitFunc func(param *MultipartBlobCommitInput) (*MultipartBlobCommitOutput, error)
@@ -107,6 +108,9 @@ func (s *TestBackend) GetBlob(param *GetBlobInput) (*GetBlobOutput, error) {
 }
 
 func (s *TestBackend) PutBlob(param *PutBlobInput) (*PutBlobOutput, error) {
+	if s.PutBlobFunc != nil {
+		return s.PutBlobFunc(param)
+	}
 	if s.err != nil {
 		return nil, s.err
 	}
