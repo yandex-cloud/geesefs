@@ -1681,6 +1681,9 @@ func renameRecursive(fromInode *Inode, newParent *Inode, to string) {
 	toDir.dirtyQueueId = oldQId
 	// Swap reference counts - the kernel will still send forget ops for the new inode
 	fromInode.refcnt, toDir.refcnt = toDir.refcnt, fromInode.refcnt
+	// toDir took fromInode's place in the parent's Children, so it also takes that ref
+	atomic.AddInt64(&toDir.refcnt, 1)
+	atomic.AddInt64(&fromInode.refcnt, -1)
 	for len(fromInode.dir.Children) > 0 {
 		child := fromInode.dir.Children[0]
 		child.mu.Lock()

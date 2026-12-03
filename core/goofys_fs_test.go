@@ -30,6 +30,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jacobsa/fuse/fuseops"
 	. "gopkg.in/check.v1"
 
 	"github.com/yandex-cloud/geesefs/core/cfg"
@@ -586,6 +587,67 @@ func (s *GoofysTest) TestRenameDirExpiredDestinationNoCloud(t *C) {
 	t.Assert(fromAfter, IsNil)
 	t.Assert(toAfter, NotNil)
 	t.Assert(toAfter.Id, Equals, fromId)
+}
+
+func (s *GoofysTest) TestRenameDirThenForgetNoCloud(t *C) {
+	flags := cfg.DefaultFlags()
+	flags.StatCacheTTL = time.Minute
+
+	backend := &TestBackend{
+		err: syscall.ENOSYS,
+		ListBlobsFunc: func(param *ListBlobsInput) (*ListBlobsOutput, error) {
+			if NilStr(param.Prefix) == "after/" {
+				return &ListBlobsOutput{Items: []BlobItemOutput{{Key: PString("after/")}}}, nil
+			}
+			return &ListBlobsOutput{}, nil
+		},
+		HeadBlobFunc: func(param *HeadBlobInput) (*HeadBlobOutput, error) {
+			if param.Key == "after/" {
+				return &HeadBlobOutput{BlobItemOutput: BlobItemOutput{Key: PString("after/")}, IsDirBlob: true}, nil
+			}
+			return nil, syscall.ENOENT
+		},
+		PutBlobFunc: func(param *PutBlobInput) (*PutBlobOutput, error) {
+			return &PutBlobOutput{ETag: PString("\"etag\""), LastModified: PTime(time.Now())}, nil
+		},
+	}
+	s.cloud = backend
+	var err error
+	s.fs, err = newGoofys(context.Background(), "test", flags, func(string, *cfg.FlagStorage) (StorageBackend, error) {
+		return backend, nil
+	})
+	t.Assert(err, IsNil)
+
+	fsint := NewGoofysFuse(s.fs)
+	root := s.getRoot(t)
+
+	mkdirOp := fuseops.MkDirOp{Parent: root.Id, Name: "before"}
+	err = fsint.MkDir(nil, &mkdirOp)
+	t.Assert(err, IsNil)
+
+	err = fsint.Rename(nil, &fuseops.RenameOp{
+		OldParent: root.Id,
+		OldName:   "before",
+		NewParent: root.Id,
+		NewName:   "after",
+	})
+	t.Assert(err, IsNil)
+
+	dir, err := s.fs.LookupPath("after")
+	t.Assert(err, IsNil)
+	err = dir.SyncFile()
+	t.Assert(err, IsNil)
+
+	// The kernel keeps the inode ID across rename, then forgets its only lookup
+	err = fsint.ForgetInode(nil, &fuseops.ForgetInodeOp{Inode: mkdirOp.Entry.Child, N: 1})
+	t.Assert(err, IsNil)
+
+	lookupOp := fuseops.LookUpInodeOp{Parent: root.Id, Name: "after"}
+	err = fsint.LookUpInode(nil, &lookupOp)
+	t.Assert(err, IsNil)
+
+	err = fsint.OpenDir(nil, &fuseops.OpenDirOp{Inode: lookupOp.Entry.Child})
+	t.Assert(err, IsNil)
 }
 
 func (s *GoofysTest) TestSlurpLookupNoCloud(t *C) {
