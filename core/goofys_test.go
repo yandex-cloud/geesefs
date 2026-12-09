@@ -3087,3 +3087,39 @@ func (s *GoofysTest) TestPatchObject(t *C) {
 	t.Assert(n, Equals, len(modifiedData))
 	t.Assert(string(readBuf), Equals, string(modifiedData))
 }
+
+func (s *GoofysTest) TestPatchKeepsMtime(t *C) {
+	if !s.fs.flags.UsePatch {
+		t.Skip("PATCH is not supported")
+	}
+	s.fs.flags.EnableMtime = true
+
+	fileName := "testPatchKeepsMtime"
+	fileSize := int64(64 * 1024)
+	fh := s.testCreateAndWrite(t, fileName, fileSize, fileSize, true)
+	err := fh.inode.SyncFile()
+	t.Assert(err, IsNil)
+
+	oldMtime := time.Unix(1704198600, 0)
+	err = fh.inode.SetAttributes(nil, nil, &oldMtime, nil, nil)
+	t.Assert(err, IsNil)
+	err = fh.inode.SyncFile()
+	t.Assert(err, IsNil)
+
+	resp, err := s.cloud.HeadBlob(&HeadBlobInput{Key: fileName})
+	t.Assert(err, IsNil)
+	t.Assert(resp.Metadata["mtime"], NotNil)
+	t.Assert(*resp.Metadata["mtime"], Equals, "1704198600")
+
+	appended := []byte("appended\n")
+	err = fh.WriteFile(fileSize, appended, true)
+	t.Assert(err, IsNil)
+	err = fh.inode.SyncFile()
+	t.Assert(err, IsNil)
+
+	resp, err = s.cloud.HeadBlob(&HeadBlobInput{Key: fileName})
+	t.Assert(err, IsNil)
+	t.Assert(resp.Size, Equals, uint64(fileSize)+uint64(len(appended)))
+	t.Assert(resp.Metadata["mtime"], NotNil)
+	t.Assert(*resp.Metadata["mtime"], Equals, strconv.FormatInt(fh.inode.GetAttributes().Mtime.Unix(), 10))
+}
