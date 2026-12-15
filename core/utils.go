@@ -15,7 +15,7 @@
 package core
 
 import (
-	"fmt"
+	"net/url"
 	"strings"
 	"time"
 	"unicode"
@@ -156,7 +156,7 @@ func xattrEscape(value string) (s string) {
 		} else if unicode.IsPrint(c) {
 			s += string(c)
 		} else {
-			s += "%" + fmt.Sprintf("%02X", c)
+			s += url.PathEscape(string(c))
 		}
 	}
 
