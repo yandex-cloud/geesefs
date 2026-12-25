@@ -309,6 +309,12 @@ func (inode *Inode) LoadRange(offset, size uint64, readAheadSize uint64, ignoreM
 
 	// Collect requests to the server and disk
 	readRanges, loading, flushCleared := inode.buffers.GetHoles(offset, raSize)
+	if flushCleared && raSize > size {
+		// Only flush for evicted bytes in the requested range. Otherwise
+		// loadFromServer could extend a cache miss into the evicted part again.
+		readAheadSize = 0
+		readRanges, loading, flushCleared = inode.buffers.GetHoles(offset, size)
+	}
 	if flushCleared {
 		// One of the buffers is saved as a part and then removed
 		// We must complete multipart upload to be able to read it back
