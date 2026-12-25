@@ -291,11 +291,26 @@ func (parent *Inode) listObjectsSlurp(inode *Inode, startAfter string, sealEnd b
 			if d != parent {
 				d.mu.Lock()
 			}
-			if startAfter == "" {
-				// Fresh cycle only - see markRefreshStart().
-				d.markRefreshStart(refreshStart)
+			if !d.dir.refreshStartTime.After(refreshStart) {
+				if startAfter != "" {
+					// Continuation call: the directory may be assembled across
+					// several calls - seal it as before, but do not move the
+					// refresh boundary (see markRefreshStart()).
+					d.sealDir()
+				} else {
+					// Fresh cycle: this call's listing fully covered the
+					// directory's key range.
+					d.markRefreshStart(refreshStart)
+					d.sealDir()
+				}
 			}
-			d.sealDir()
+			// If a newer refresh cycle has claimed this directory since this
+			// call started, skip sealing: that cycle's LIST may still be in
+			// flight, and evicting under its unbacked boundary could drop live
+			// entries that this call's (older) listing still sees. The newer
+			// cycle seals the directory when its own listing completes. If that
+			// cycle's listing fails, eviction is deferred to the next successful
+			// cycle - conservative, no data loss.
 			if d != parent {
 				d.mu.Unlock()
 			}
@@ -322,11 +337,18 @@ func (parent *Inode) listObjectsSlurp(inode *Inode, startAfter string, sealEnd b
 		if inode != parent {
 			inode.mu.Lock()
 		}
-		if startAfter == "" {
-			// Fresh cycle only - see markRefreshStart().
-			inode.markRefreshStart(refreshStart)
+		if !inode.dir.refreshStartTime.After(refreshStart) {
+			if startAfter != "" {
+				// Continuation call: seal as before, without moving the refresh
+				// boundary (see markRefreshStart()).
+				inode.sealDir()
+			} else {
+				// Fresh cycle: this call's listing fully covered inode's key
+				// range (see the dirs loop above).
+				inode.markRefreshStart(refreshStart)
+				inode.sealDir()
+			}
 		}
-		inode.sealDir()
 		if inode != parent {
 			inode.mu.Unlock()
 		}
@@ -398,6 +420,19 @@ func (dir *DirInodeData) checkGapLoaded(key string, newerThan time.Time) bool {
 
 // LOCKS_REQUIRED(inode.mu)
 func (inode *Inode) sealDir() {
+	inode.sealDirAt(inode.dir.refreshStartTime)
+}
+
+// sealDirAt seals the directory and expires its children against the given
+// listing-cycle boundary. The boundary must be backed by a completed listing
+// that fully covered the directory's key range: every pre-existing child was
+// touched (AttrTime updated) by that listing, so only entries missing from it
+// can be evicted. Sealing under a boundary claimed by a newer cycle whose
+// listing has not completed yet could drop live entries - the callers in
+// listObjectsSlurp() and listObjectsFlat() guard their seal calls accordingly.
+// The zero boundary evicts nothing (bookkeeping-only seal).
+// LOCKS_REQUIRED(inode.mu)
+func (inode *Inode) sealDirAt(boundary time.Time) {
 	inode.dir.listMarker = ""
 	inode.dir.listDone = true
 	inode.dir.lastFromCloud = nil
@@ -408,7 +443,7 @@ func (inode *Inode) sealDir() {
 	} else {
 		inode.Attributes.Mtime, inode.Attributes.Ctime = inode.findChildMaxTime()
 	}
-	inode.removeExpired("")
+	inode.removeExpired("", boundary)
 }
 
 // markRefreshStart records the start time of a fresh (non-continuation)
@@ -421,7 +456,10 @@ func (inode *Inode) sealDir() {
 // (listObjectsSlurp with startAfter != "", e.g. Rename()'s pagination loop):
 // such a directory may be assembled across several calls, and advancing to
 // the current call's time would falsely evict live children touched by
-// earlier pages.
+// earlier pages. Call sites also skip this helper and sealDir() when a newer
+// refresh cycle has already claimed the directory (dir.refreshStartTime
+// newer than this cycle's start): that cycle's listing may still be in
+// flight, so its boundary is not backed by a completed listing yet.
 //
 // Without this, a directory sealed by a parent slurp keeps a zero or stale
 // refreshStartTime forever, removeExpired() is a permanent no-op for it, and
@@ -601,13 +639,23 @@ func intelligentListCut(resp *ListBlobsOutput, flags *cfg.FlagStorage, cloud Sto
 	return
 }
 
-func (dh *DirHandle) listObjectsFlat() (start string, err error) {
+// listObjectsFlat fetches the next flat-listing page of the directory and,
+// on the final page, seals it. cycleBoundary is the start time of the refresh
+// cycle this listing belongs to (set by loadListing(); callers without a
+// cycle, e.g. ClusterFs, pass the directory's current refreshStartTime).
+// The LIST is issued with inode.mu released: a newer cycle may claim the
+// directory (newer refreshStartTime) while it is in flight. If that
+// happened, the response is not applied at all: the caller is told the
+// listing was superseded and must not touch the newer cycle's state
+// (children, lastFromCloud, listMarker). The newer cycle seals and evicts
+// when its own listing completes.
+func (dh *DirHandle) listObjectsFlat(cycleBoundary time.Time) (start string, superseded bool, err error) {
 	dh.inode.mu.Lock()
 	cloud, prefix := dh.inode.cloud()
 	if cloud == nil {
 		// Stale inode
 		dh.inode.mu.Unlock()
-		return "", syscall.ESTALE
+		return "", false, syscall.ESTALE
 	}
 	if dh.inode.oldParent != nil {
 		_, prefix = dh.inode.oldParent.cloud()
@@ -647,6 +695,18 @@ func (dh *DirHandle) listObjectsFlat() (start string, err error) {
 	}
 
 	dh.inode.mu.Lock()
+	if dh.inode.dir.refreshStartTime.After(cycleBoundary) {
+		// A newer refresh cycle claimed the directory while our LIST was in
+		// flight. Stop before applying anything: handleListResult() would
+		// touch children with a time after the newer cycle's boundary
+		// (reviving entries the newer listing dropped and defeating its
+		// eviction), and the truncated branch below would overwrite the
+		// newer cycle's listMarker. The newer cycle seals and evicts when
+		// its own listing completes.
+		dh.inode.fs.completeInflightListing(myList)
+		dh.inode.mu.Unlock()
+		return "", true, nil
+	}
 	dh.handleListResult(resp, prefix, dh.inode.fs.completeInflightListing(myList))
 
 	if resp.IsTruncated {
@@ -656,7 +716,11 @@ func (dh *DirHandle) listObjectsFlat() (start string, err error) {
 			dh.inode.dir.listMarker = lastName
 		}
 	} else {
-		dh.inode.sealDir()
+		// Our listing is complete and covers the directory: seal and expire
+		// children under our own (backed) cycle boundary. A newer cycle
+		// cannot claim the directory while we hold inode.mu, so this seal is
+		// always against our own backed boundary.
+		dh.inode.sealDirAt(cycleBoundary)
 	}
 
 	dh.inode.mu.Unlock()
@@ -690,20 +754,29 @@ func (dh *DirHandle) checkDirPosition() {
 func (dh *DirHandle) loadListing() error {
 	parent := dh.inode
 
-	if parent.dir.listMarker == "" {
+	if parent.dir.listMarker == "" && (!parent.dir.listDone || parent.fs.flags.StatCacheTTL != 0) {
 		// listMarker is nil => We just started refreshing this directory.
-		// loadListing() is only called from ReadDir when DirTime has expired,
-		// so this always starts a new listing cycle - including for directories
-		// that were sealed (listDone == true) by a parent slurp. refreshStartTime
-		// must be reset here: removeExpired() evicts children whose AttrTime is
-		// Before(refreshStartTime), so a zero or stale value would keep entries
-		// deleted remotely in the directory cache forever (phantom entries).
+		// loadListing() is only called from ReadDir when DirTime has expired.
+		// With StatCacheTTL != 0 this always starts a new listing cycle -
+		// including for directories sealed (listDone == true) by a parent
+		// slurp: refreshStartTime must be reset here, because removeExpired()
+		// evicts children Before(refreshStartTime), and a zero or stale value
+		// would keep remotely deleted entries in the directory cache forever
+		// (phantom entries). With StatCacheTTL == 0 an already sealed directory
+		// is complete, and re-initializing on every ReadDir step (expired() is
+		// always true at TTL 0) would restart the flat listing per entry - one
+		// LIST per file - so the sealed state is kept there.
 		parent.dir.listDone = false
 		parent.dir.lastFromCloud = nil
 		parent.dir.refreshStartTime = time.Now()
 		parent.dir.Gaps = nil
 		parent.dir.forgetDuringList = false
 	}
+	// Boundary of this refresh cycle as seen at its start: a newer cycle may
+	// claim the directory while our listing is in flight, in which case the
+	// seal/eviction passes below are skipped - the newer cycle seals the
+	// directory when it completes (see listObjectsSlurp()).
+	cycleStart := parent.dir.refreshStartTime
 
 	// We don't want to wait for the whole slurp to finish when we just do 'ls ./dir/subdir'
 	// because subdir may be very large. So we only use slurp at the beginning of the directory.
@@ -736,10 +809,11 @@ func (dh *DirHandle) loadListing() error {
 		if err != nil {
 			return err
 		}
-		if done && !parent.dir.listDone {
+		if done && !parent.dir.listDone && !parent.dir.refreshStartTime.After(cycleStart) {
 			// Usually subdirs are sealed by slurp
 			// However, it is possible that sometimes they're not
 			// For example, in case of a nested mount...
+			// Skip sealing under a boundary claimed by a newer in-flight cycle.
 			parent.sealDir()
 		}
 	}
@@ -747,7 +821,7 @@ func (dh *DirHandle) loadListing() error {
 	loaded, startMarker := false, ""
 	for parent.dir.lastFromCloud == nil && !parent.dir.listDone {
 		parent.mu.Unlock()
-		start, err := dh.listObjectsFlat()
+		start, superseded, err := dh.listObjectsFlat(cycleStart)
 		if !loaded {
 			loaded, startMarker = true, start
 		}
@@ -755,10 +829,19 @@ func (dh *DirHandle) loadListing() error {
 		if err != nil {
 			return err
 		}
+		if superseded {
+			// A newer refresh cycle claimed the directory while our LIST was
+			// in flight: stop without touching the pagination state it owns.
+			// That cycle seals and evicts when its own listing completes. If
+			// its listing fails, a later pass re-lists: with listMarker set,
+			// loadListing() skips re-initialization and the completing pass
+			// seals under the boundary recorded at its own start.
+			return nil
+		}
 	}
 
-	if loaded || parent.dir.listDone {
-		parent.removeExpired(startMarker)
+	if (loaded || parent.dir.listDone) && !parent.dir.refreshStartTime.After(cycleStart) {
+		parent.removeExpired(startMarker, parent.dir.refreshStartTime)
 	}
 
 	return nil
@@ -804,7 +887,12 @@ func (dh *DirHandle) Next(name string) {
 	dh.lastName = name
 }
 
-func (parent *Inode) removeExpired(from string) {
+// removeExpired evicts children not seen since the given listing-cycle
+// boundary: a child is evicted when its AttrTime is before boundary (no
+// completed listing covering the directory has touched it since), it has no
+// open file handles, and it is not locally modified. The boundary must belong
+// to a completed listing - see sealDirAt().
+func (parent *Inode) removeExpired(from string, boundary time.Time) {
 	// Skip stale inodes
 	var notifications []interface{}
 	var pos int
@@ -817,7 +905,7 @@ func (parent *Inode) removeExpired(from string) {
 		if parent.dir.lastFromCloud != nil && childTmp.Name >= *parent.dir.lastFromCloud {
 			break
 		}
-		if childTmp.AttrTime.Before(parent.dir.refreshStartTime) &&
+		if childTmp.AttrTime.Before(boundary) &&
 			atomic.LoadInt32(&childTmp.fileHandles) == 0 &&
 			atomic.LoadInt32(&childTmp.CacheState) <= ST_DEAD &&
 			(!childTmp.isDir() || atomic.LoadInt64(&childTmp.dir.ModifiedChildren) == 0) {

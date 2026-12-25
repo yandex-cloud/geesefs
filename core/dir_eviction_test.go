@@ -104,6 +104,12 @@ func TestSlurpPaginationDoesNotEvictLiveChildren(t *testing.T) {
 		}
 	}
 	t.Logf("calls=%d children=%d deletes=%d", calls, len(got), deletes)
+	if calls != 2 {
+		t.Errorf("fixture did not paginate as expected: calls=%d, want 2", calls)
+	}
+	if deletes != 0 {
+		t.Errorf("false evictions: got %d NotifyDelete(s), want 0", deletes)
+	}
 	if len(got) != 1500 {
 		t.Fatalf("live children lost: want 1500, got %d", len(got))
 	}
@@ -181,11 +187,13 @@ func TestRemoteDeleteEvictedOnNextFreshCycle(t *testing.T) {
 	}
 	a.mu.Lock()
 	phantom := a.findChildUnlocked("phantom.py")
-	if phantom == nil {
+	alive := a.findChildUnlocked("alive.py")
+	if phantom == nil || alive == nil {
 		a.mu.Unlock()
-		t.Fatal("phantom.py missing after cycle 1")
+		t.Fatalf("cycle 1 children missing: phantom=%v alive=%v", phantom != nil, alive != nil)
 	}
 	attrBefore := phantom.AttrTime
+	phantomID, aliveID := phantom.Id, alive.Id
 	a.mu.Unlock()
 
 	// External deletion (aws s3 sync): the key disappears from S3.
@@ -207,18 +215,32 @@ func TestRemoteDeleteEvictedOnNextFreshCycle(t *testing.T) {
 	children := len(a.dir.Children)
 	a.mu.Unlock()
 
-	deletes := 0
+	phantomDeletes, aliveDeletes := 0, 0
 	for _, n := range notifications {
-		if _, ok := n.(*fuseops.NotifyDelete); ok {
-			deletes++
+		if del, ok := n.(*fuseops.NotifyDelete); ok {
+			switch del.Child {
+			case phantomID:
+				phantomDeletes++
+			case aliveID:
+				aliveDeletes++
+			}
 		}
 	}
-	t.Logf("children=%d alive=%v phantom=%v deletes=%d", children, gotAlive != nil, gotPhantom != nil, deletes)
+	t.Logf("children=%d alive=%v phantom=%v phantomDeletes=%d aliveDeletes=%d", children, gotAlive != nil, gotPhantom != nil, phantomDeletes, aliveDeletes)
 	if gotPhantom != nil {
 		t.Fatalf("phantom entry survived remote deletion (attrBefore=%v, children=%d)", attrBefore, children)
 	}
 	if gotAlive == nil {
 		t.Fatal("live child alive.py was falsely evicted")
+	}
+	if gotAlive.Id != aliveID {
+		t.Errorf("live child inode changed: was %d, now %d", aliveID, gotAlive.Id)
+	}
+	if phantomDeletes < 1 {
+		t.Errorf("evicted phantom inode %d produced no NotifyDelete", phantomID)
+	}
+	if aliveDeletes != 0 {
+		t.Errorf("false NotifyDelete for live inode %d", aliveID)
 	}
 	if children != 1 {
 		t.Fatalf("unexpected children count: %d", children)

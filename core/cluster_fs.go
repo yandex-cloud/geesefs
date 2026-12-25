@@ -791,9 +791,19 @@ func (fs *ClusterFs) StatPrinter() {
 func (dh *DirHandle) loadChildren() error {
 	inode := dh.inode
 	for inode.dir.lastFromCloud == nil && !inode.dir.listDone {
-		_, err := dh.listObjectsFlat()
+		// ClusterFs has no refresh-cycle bookkeeping: pass the directory's
+		// current boundary (read under the lock; zero for a fresh inode) -
+		// seals without expiry, as before.
+		inode.mu.Lock()
+		boundary := inode.dir.refreshStartTime
+		inode.mu.Unlock()
+		_, superseded, err := dh.listObjectsFlat(boundary)
 		if err != nil {
 			return err
+		}
+		if superseded {
+			// A newer cycle owns the directory's pagination state now.
+			return nil
 		}
 	}
 	return nil
