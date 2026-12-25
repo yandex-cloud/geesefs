@@ -240,6 +240,9 @@ func RetryListBlobs(flags *cfg.FlagStorage, cloud StorageBackend, req *ListBlobs
 }
 
 func (parent *Inode) listObjectsSlurp(inode *Inode, startAfter string, sealEnd bool, lock bool) (nextStartAfter string, err error) {
+	// Start time of this listing cycle. Propagated to directories sealed by
+	// fresh (startAfter == "") cycles only - see markRefreshStart().
+	refreshStart := time.Now()
 	// Prefix is for insertSubTree
 	cloud, prefix := parent.cloud()
 	if prefix != "" {
@@ -288,6 +291,10 @@ func (parent *Inode) listObjectsSlurp(inode *Inode, startAfter string, sealEnd b
 			if d != parent {
 				d.mu.Lock()
 			}
+			if startAfter == "" {
+				// Fresh cycle only - see markRefreshStart().
+				d.markRefreshStart(refreshStart)
+			}
 			d.sealDir()
 			if d != parent {
 				d.mu.Unlock()
@@ -314,6 +321,10 @@ func (parent *Inode) listObjectsSlurp(inode *Inode, startAfter string, sealEnd b
 	if seal {
 		if inode != parent {
 			inode.mu.Lock()
+		}
+		if startAfter == "" {
+			// Fresh cycle only - see markRefreshStart().
+			inode.markRefreshStart(refreshStart)
 		}
 		inode.sealDir()
 		if inode != parent {
@@ -398,6 +409,29 @@ func (inode *Inode) sealDir() {
 		inode.Attributes.Mtime, inode.Attributes.Ctime = inode.findChildMaxTime()
 	}
 	inode.removeExpired("")
+}
+
+// markRefreshStart records the start time of a fresh (non-continuation)
+// listing cycle that has fully enumerated this directory's key range, so
+// removeExpired() (via sealDir()) can evict children missing from the cloud
+// listing. It only moves refreshStartTime forward; a zero ("not set yet")
+// value is Before() any real time and is covered by the same check.
+//
+// Must NOT be called for directories sealed by continuation calls
+// (listObjectsSlurp with startAfter != "", e.g. Rename()'s pagination loop):
+// such a directory may be assembled across several calls, and advancing to
+// the current call's time would falsely evict live children touched by
+// earlier pages.
+//
+// Without this, a directory sealed by a parent slurp keeps a zero or stale
+// refreshStartTime forever, removeExpired() is a permanent no-op for it, and
+// entries deleted remotely keep showing up in readdir() until the mount is
+// recreated.
+// LOCKS_REQUIRED(inode.mu)
+func (inode *Inode) markRefreshStart(t time.Time) {
+	if inode.dir.refreshStartTime.Before(t) {
+		inode.dir.refreshStartTime = t
+	}
 }
 
 // LOCKS_REQUIRED(dh.inode.mu)
@@ -656,8 +690,14 @@ func (dh *DirHandle) checkDirPosition() {
 func (dh *DirHandle) loadListing() error {
 	parent := dh.inode
 
-	if !parent.dir.listDone && parent.dir.listMarker == "" {
-		// listMarker is nil => We just started refreshing this directory
+	if parent.dir.listMarker == "" {
+		// listMarker is nil => We just started refreshing this directory.
+		// loadListing() is only called from ReadDir when DirTime has expired,
+		// so this always starts a new listing cycle - including for directories
+		// that were sealed (listDone == true) by a parent slurp. refreshStartTime
+		// must be reset here: removeExpired() evicts children whose AttrTime is
+		// Before(refreshStartTime), so a zero or stale value would keep entries
+		// deleted remotely in the directory cache forever (phantom entries).
 		parent.dir.listDone = false
 		parent.dir.lastFromCloud = nil
 		parent.dir.refreshStartTime = time.Now()
