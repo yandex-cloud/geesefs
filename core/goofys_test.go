@@ -601,34 +601,41 @@ func (s *GoofysTest) TestEvictedRMWMem20M(t *C) {
 	fh.Release()
 }
 
+type streamTestBackend struct {
+	StorageBackend
+	seen       sync.Map
+	writesDone atomic.Bool
+	errorf     func(string, ...any)
+}
+
+func (b *streamTestBackend) MultipartBlobAdd(p *MultipartBlobAddInput) (*MultipartBlobAddOutput, error) {
+	key := fmt.Sprintf("%s-%d", *p.Commit.Key, p.PartNumber)
+	_, duplicate := b.seen.LoadOrStore(key, true)
+	if duplicate {
+		// Fatal would exit the flusher goroutine before it releases the part.
+		b.errorf("Part %s uploaded twice while streaming", key)
+	}
+	out, err := b.StorageBackend.MultipartBlobAdd(p)
+	if err != nil && !duplicate {
+		b.seen.Delete(key)
+	}
+	return out, err
+}
+
+func (b *streamTestBackend) MultipartBlobCommit(p *MultipartBlobCommitInput) (*MultipartBlobCommitOutput, error) {
+	if !b.writesDone.Load() {
+		b.errorf("Upload completed while still writing %s", *p.Key)
+	}
+	return b.StorageBackend.MultipartBlobCommit(p)
+}
+
 func (s *GoofysTest) TestMultiStreamMem100M(t *C) {
 	streams := []string{"stream1", "stream2", "stream3", "stream4", "stream5"}
 	inodes := make([]*Inode, len(streams))
 	fhs := make([]*FileHandle, len(streams))
 
 	root := s.getRoot(t)
-	s3 := root.dir.cloud
-	cloud := &TestBackend{StorageBackend: s3}
-	// Check that all uploads work optimally and don't complete until the end
-	cloud.MultipartBlobCommitFunc = func(param *MultipartBlobCommitInput) (*MultipartBlobCommitOutput, error) {
-		t.Fatal("Uploads should not be completed in the middle of upload")
-		return nil, syscall.ENOSYS
-	}
-	// Check that no parts are uploaded twice
-	var seenMu sync.Mutex
-	seen := make(map[string]bool)
-	cloud.MultipartBlobAddFunc = func(param *MultipartBlobAddInput) (*MultipartBlobAddOutput, error) {
-		key := *param.Commit.Key + fmt.Sprintf("-%d", param.PartNumber)
-		seenMu.Lock()
-		if seen[key] {
-			seenMu.Unlock()
-			t.Fatal("Parts should not be uploaded twice, we are streaming")
-			return nil, syscall.ENOSYS
-		}
-		seen[key] = true
-		seenMu.Unlock()
-		return s3.MultipartBlobAdd(param)
-	}
+	cloud := &streamTestBackend{StorageBackend: root.dir.cloud, errorf: t.Errorf}
 	root.dir.cloud = cloud
 
 	for i, filename := range streams {
@@ -657,7 +664,7 @@ func (s *GoofysTest) TestMultiStreamMem100M(t *C) {
 		}
 	}
 
-	cloud.MultipartBlobCommitFunc = nil
+	cloud.writesDone.Store(true)
 	for _, fh := range fhs {
 		fh.Release()
 	}

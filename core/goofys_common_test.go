@@ -27,6 +27,7 @@ import (
 	"net"
 	"os"
 	"os/user"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,7 +38,10 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/awserr"
+	"github.com/aws/aws-sdk-go/aws/client"
 	"github.com/aws/aws-sdk-go/aws/corehandlers"
+	"github.com/aws/aws-sdk-go/service/s3"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/Azure/azure-storage-blob-go/azblob"
 	"github.com/Azure/go-autorest/autorest"
@@ -277,84 +281,157 @@ func (s *GoofysTest) waitForEmulator(t *C, addr string) {
 	}
 }
 
+func missingTestBucket(err error) bool {
+	e, ok := err.(awserr.Error)
+	return ok && (e.Code() == "NoSuchBucket" || e.Code() == "BucketNotExists")
+}
+
 func (s *GoofysTest) deleteBucket(cloud StorageBackend) error {
 	var err error
-	for i := 0; i < 5; i++ {
-		param := &ListBlobsInput{}
-
-		// Azure need special handling.
-		azureKeysToRemove := make([]string, 0)
-		for {
-			resp, err := cloud.ListBlobs(param)
-			if err != nil {
-				return err
-			}
-			if len(resp.Items) == 0 {
-				// To overcome eventual consistency
-				break
-			}
-			keysToRemove := []string{}
-			for _, o := range resp.Items {
-				keysToRemove = append(keysToRemove, *o.Key)
-			}
-			if len(keysToRemove) != 0 {
-				switch cloud.(type) {
-				case *ADLv2, *AZBlob:
-					// ADLV2 and AZBlob (sometimes) supports directories. => dir can be removed only
-					// after the dir is empty. So we will remove the blobs in reverse depth order via
-					// DeleteADLBlobs after this for loop.
-					azureKeysToRemove = append(azureKeysToRemove, keysToRemove...)
-				default:
-					_, err = cloud.DeleteBlobs(&DeleteBlobsInput{Items: keysToRemove})
-					if err != nil {
-						return err
-					}
-				}
-			}
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			log.Warnf("Retrying cleanup of %s: %v", cloud.Bucket(), err)
+			time.Sleep(100 * time.Millisecond << (attempt - 1))
 		}
-
-		if len(azureKeysToRemove) != 0 {
-			err = s.DeleteADLBlobs(cloud, azureKeysToRemove)
-			if err != nil {
-				return err
-			}
+		err = s.emptyBucket(cloud)
+		if missingTestBucket(err) {
+			// A batch delete can report NoSuchBucket right after a successful list.
+			continue
 		}
-
-		_, err = cloud.MultipartExpire(&MultipartExpireInput{})
-
+		if err != nil {
+			return err
+		}
 		_, err = cloud.RemoveBucket(&RemoveBucketInput{})
-		if awsErr, ok := err.(awserr.Error); ok {
-			if awsErr.Code() == "BucketNotEmpty" {
-				log.Warnf("Retrying delete")
-				continue
-			} else if awsErr.Code() == "BucketNotExists" || awsErr.Code() == "NoSuchBucket" {
-				// Bucket is already deleted (may happen after a bad retry)
-				err = nil
-			}
+		if missingTestBucket(err) {
+			return nil
 		}
-		break
+		if e, ok := err.(awserr.Error); !ok || e.Code() != "BucketNotEmpty" {
+			return err
+		}
 	}
 	return err
+}
+
+func (s *GoofysTest) emptyBucket(cloud StorageBackend) error {
+	backend := cloud.Delegate()
+	var azureKeys []string
+	var previous []string
+	param := &ListBlobsInput{}
+	for {
+		resp, err := cloud.ListBlobs(param)
+		if missingTestBucket(err) {
+			// Confirm with RemoveBucket, including after a lost DELETE response.
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if len(resp.Items) == 0 {
+			break
+		}
+		keys := make([]string, len(resp.Items))
+		for i, o := range resp.Items {
+			keys[i] = *o.Key
+		}
+		if slices.Equal(keys, previous) {
+			return fmt.Errorf("deleting objects made no progress, first key %q", keys[0])
+		}
+		previous = keys
+		switch b := backend.(type) {
+		case *ADLv2, *AZBlob:
+			// Azure requires children to be deleted before their parents.
+			azureKeys = append(azureKeys, keys...)
+			param.ContinuationToken = resp.NextContinuationToken
+		case *S3Backend:
+			err = deleteTestObjects(b, keys)
+		default:
+			_, err = cloud.DeleteBlobs(&DeleteBlobsInput{Items: keys})
+		}
+		if err != nil {
+			return err
+		}
+		if !resp.IsTruncated {
+			break
+		}
+	}
+	if len(azureKeys) > 0 {
+		return s.DeleteADLBlobs(cloud, azureKeys)
+	}
+	if b, ok := backend.(*S3Backend); ok {
+		return abortTestUploads(b)
+	}
+	_, err := cloud.MultipartExpire(&MultipartExpireInput{})
+	if err == syscall.ENOTSUP {
+		return nil
+	}
+	return err
+}
+
+// DeleteBlobs discards per-key errors in successful HTTP responses.
+func deleteTestObjects(backend *S3Backend, keys []string) error {
+	objects := make([]*s3.ObjectIdentifier, len(keys))
+	for i := range keys {
+		objects[i] = &s3.ObjectIdentifier{Key: &keys[i]}
+	}
+	out, err := backend.DeleteObjects(&s3.DeleteObjectsInput{
+		Bucket: &backend.bucket, Delete: &s3.Delete{Objects: objects},
+	})
+	if err != nil {
+		return err
+	}
+	if len(out.Errors) > 0 {
+		e := out.Errors[0]
+		message := fmt.Sprintf("delete %q: %s", aws.StringValue(e.Key), aws.StringValue(e.Message))
+		return awserr.New(aws.StringValue(e.Code), message, nil)
+	}
+	return nil
+}
+
+// Test buckets are private to the test. Wait for even fresh uploads to be
+// aborted before removing the bucket, unlike the background expiry pass.
+func abortTestUploads(backend *S3Backend) error {
+	input := &s3.ListMultipartUploadsInput{Bucket: &backend.bucket}
+	for {
+		page, err := backend.ListMultipartUploads(input)
+		if err != nil {
+			return err
+		}
+		for _, upload := range page.Uploads {
+			_, err := backend.AbortMultipartUpload(&s3.AbortMultipartUploadInput{
+				Bucket: &backend.bucket, Key: upload.Key, UploadId: upload.UploadId,
+			})
+			if e, ok := err.(awserr.Error); ok && e.Code() == "NoSuchUpload" {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if !aws.BoolValue(page.IsTruncated) {
+			return nil
+		}
+		input.KeyMarker, input.UploadIdMarker = page.NextKeyMarker, page.NextUploadIdMarker
+	}
 }
 
 func (s *GoofysTest) TearDownTest(t *C) {
 	close(s.timeout)
 	s.timeout = nil
 
-	if strings.Index(t.TestName(), "NoCloud") >= 0 {
-		return
-	}
-
-	if s.fs != nil {
-		s.fs.SyncTree(nil)
-		s.fs.Shutdown()
-	}
-
 	for _, cloud := range s.removeBucket {
-		err := s.deleteBucket(cloud)
-		t.Assert(err, IsNil)
+		defer func() {
+			t.Check(s.deleteBucket(cloud), IsNil, Commentf("bucket %s", cloud.Bucket()))
+		}()
 	}
 	s.removeBucket = nil
+
+	if fs := s.fs; fs != nil {
+		s.fs = nil
+		defer fs.Shutdown()
+		if !strings.Contains(t.TestName(), "NoCloud") {
+			fs.SyncTree(nil)
+		}
+	}
 }
 
 func (s *GoofysTest) removeBlob(cloud StorageBackend, t *C, blobPath string) {
@@ -367,13 +444,10 @@ func (s *GoofysTest) removeBlob(cloud StorageBackend, t *C, blobPath string) {
 
 func (s *GoofysTest) setupBlobs(cloud StorageBackend, t *C, env map[string]*string) {
 	const concurrency = 10
-	throttler := make(semaphore, concurrency)
-	throttler.P(concurrency)
-
-	var globalErr error
-	for path, c := range env {
-		throttler.V(1)
-		go func(path string, content *string) {
+	var puts errgroup.Group
+	puts.SetLimit(concurrency)
+	for path, content := range env {
+		puts.Go(func() error {
 			dir := false
 			if content == nil {
 				if strings.HasSuffix(path, "/") {
@@ -386,8 +460,7 @@ func (s *GoofysTest) setupBlobs(cloud StorageBackend, t *C, env map[string]*stri
 					content = &path
 				}
 			}
-			defer throttler.P(1)
-			params := &PutBlobInput{
+			_, err := cloud.PutBlob(&PutBlobInput{
 				Key:  path,
 				Body: bytes.NewReader([]byte(*content)),
 				Size: PUInt64(uint64(len(*content))),
@@ -395,50 +468,45 @@ func (s *GoofysTest) setupBlobs(cloud StorageBackend, t *C, env map[string]*stri
 					"name": aws.String(path + "+/#%00"),
 				},
 				DirBlob: dir,
-			}
-
-			_, err := cloud.PutBlob(params)
+			})
 			if err != nil {
-				globalErr = err
+				return fmt.Errorf("PUT %s: %w", path, err)
 			}
-			t.Assert(err, IsNil)
-		}(path, c)
+			return nil
+		})
 	}
-	throttler.V(concurrency)
-	throttler = make(semaphore, concurrency)
-	throttler.P(concurrency)
-	t.Assert(globalErr, IsNil)
+	t.Assert(puts.Wait(), IsNil)
 
-	// double check, except on AWS S3, because there we sometimes
-	// hit 404 NoSuchBucket and there's no way to distinguish that
-	// from 404 KeyNotFound
-	if !hasEnv("AWS") {
-		for path, c := range env {
-			throttler.V(1)
-			go func(path string, content *string) {
-				defer throttler.P(1)
-				params := &HeadBlobInput{Key: path}
-				res, err := cloud.HeadBlob(params)
-				if err != nil {
-					log.Errorf("Unexpected error: HEAD %v returned %v", path, err)
-					if err == syscall.ENOENT {
-						time.Sleep(3 * time.Second)
-						res, err = cloud.HeadBlob(params)
-					}
-				}
-				t.Assert(err, IsNil)
-				if content != nil {
-					t.Assert(res.Size, Equals, uint64(len(*content)))
-				} else if strings.HasSuffix(path, "/") || path == "zero" {
-					t.Assert(res.Size, Equals, uint64(0))
-				} else {
-					t.Assert(res.Size, Equals, uint64(len(path)))
-				}
-			}(path, c)
-		}
-		throttler.V(concurrency)
-		t.Assert(globalErr, IsNil)
+	// On AWS S3 we can't distinguish NoSuchBucket from KeyNotFound here.
+	if hasEnv("AWS") {
+		return
 	}
+	var heads errgroup.Group
+	heads.SetLimit(concurrency)
+	for path, content := range env {
+		heads.Go(func() error {
+			params := &HeadBlobInput{Key: path}
+			res, err := cloud.HeadBlob(params)
+			if err == syscall.ENOENT {
+				time.Sleep(3 * time.Second)
+				res, err = cloud.HeadBlob(params)
+			}
+			if err != nil {
+				return fmt.Errorf("HEAD %s: %w", path, err)
+			}
+			size := len(path)
+			if content != nil {
+				size = len(*content)
+			} else if strings.HasSuffix(path, "/") || path == "zero" {
+				size = 0
+			}
+			if res.Size != uint64(size) {
+				return fmt.Errorf("HEAD %s: got size %d, want %d", path, res.Size, size)
+			}
+			return nil
+		})
+	}
+	t.Assert(heads.Wait(), IsNil)
 }
 
 func (s *GoofysTest) setupDefaultEnv(t *C, prefix string) {
@@ -464,15 +532,14 @@ func (s *GoofysTest) setUpTestTimeout(t *C, timeout time.Duration) {
 		close(s.timeout)
 	}
 	s.timeout = make(chan int)
+	done := s.timeout
 	debug.SetTraceback("all")
 	started := time.Now()
 
 	go func() {
 		select {
-		case _, ok := <-s.timeout:
-			if !ok {
-				return
-			}
+		case <-done:
+			return
 		case <-time.After(timeout):
 			panic(fmt.Sprintf("timeout %v reached. Started %v now %v",
 				timeout, started, time.Now()))
@@ -518,6 +585,7 @@ func (s *GoofysTest) SetUpTest(t *C) {
 
 	if cloud == "s3" {
 		conf := s.selectTestConfig(t, flags)
+		conf.SDKMaxRetries = client.DefaultRetryerMaxNumRetries
 		flags.Backend = &conf
 
 		s.emulator = hasEnv("EMULATOR")
