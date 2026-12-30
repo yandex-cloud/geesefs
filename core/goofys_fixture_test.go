@@ -71,7 +71,11 @@ func (s *GoofysTest) TestStreamingPartRetryNoCloud(c *check.C) {
 	})
 	c.Assert(err, check.IsNil)
 
-	inodes, handles := s.writeStreams(c, []string{"stream"}, 20)
+	var violations atomic.Int32
+	inodes, handles := s.writeStreams(c, []string{"stream"}, 20, func(format string, args ...any) {
+		c.Logf(format, args...)
+		violations.Add(1)
+	})
 	defer handles[0].Release()
 	// SyncFile may report the reset until the background flusher retries the part.
 	deadline := time.Now().Add(3 * time.Second)
@@ -85,32 +89,30 @@ func (s *GoofysTest) TestStreamingPartRetryNoCloud(c *check.C) {
 	c.Assert(err, check.IsNil, check.Commentf("part attempts: %d", backend.attempts.Load()))
 	c.Assert(backend.attempts.Load(), check.Equals, int32(2))
 	c.Assert(backend.committed.Load(), check.Equals, true)
+	c.Assert(violations.Load(), check.Equals, int32(0))
+
+	// Replay a successful part through the backend used by the filesystem.
+	_, err = s.getRoot(c).dir.cloud.MultipartBlobAdd(&MultipartBlobAddInput{
+		Commit: &MultipartBlobCommitInput{Key: PString("stream")}, PartNumber: 1,
+	})
+	c.Assert(err, check.IsNil)
+	c.Assert(violations.Load(), check.Equals, int32(1), check.Commentf("duplicate successful part was not detected"))
 }
 
-func TestStreamingGuards(t *testing.T) {
+func TestStreamingCommitGuard(t *testing.T) {
 	var violations int
 	cloud := &streamTestBackend{
 		StorageBackend: &retryStreamBackend{},
 		errorf:         func(string, ...any) { violations++ },
 	}
-	part := &MultipartBlobAddInput{
-		Commit: &MultipartBlobCommitInput{Key: PString("stream")}, PartNumber: 1,
-	}
-	cloud.MultipartBlobAdd(part)
-	if violations != 0 {
-		t.Fatal("first upload was rejected")
-	}
-	cloud.MultipartBlobAdd(part)
+	commit := &MultipartBlobCommitInput{Key: PString("stream")}
+	cloud.MultipartBlobCommit(commit)
 	if violations != 1 {
-		t.Fatal("duplicate successful part was not detected")
-	}
-	cloud.MultipartBlobCommit(part.Commit)
-	if violations != 2 {
 		t.Fatal("early commit was not detected")
 	}
 	cloud.writesDone.Store(true)
-	cloud.MultipartBlobCommit(part.Commit)
-	if violations != 2 {
+	cloud.MultipartBlobCommit(commit)
+	if violations != 1 {
 		t.Fatal("commit after writes was rejected")
 	}
 }
@@ -157,14 +159,17 @@ func TestTearDownAfterPartialSetup(t *testing.T) {
 	fs.flusherCond = sync.NewCond(&fs.flusherMu)
 	suite := &GoofysTest{fs: fs, timeout: make(chan int)}
 	suite.TearDownTest(&check.C{})
-	var out bytes.Buffer
-	result := check.Run(suite, &check.RunConf{Filter: "^GoofysTest\\.TestGetRootInode$", Output: &out})
-	if result.Failed != 1 || result.Missed != 1 || result.FixturePanicked != 0 || !strings.Contains(out.String(), "AccessDenied") {
-		t.Fatalf("expected a failed setup PUT and clean teardown, got %s\n%s", result, &out)
+	// The next teardown must not try to remove the previous test's bucket again.
+	for range 2 {
+		var out bytes.Buffer
+		result := check.Run(suite, &check.RunConf{Filter: "^GoofysTest\\.TestGetRootInode$", Output: &out})
+		if result.Failed != 1 || result.Missed != 1 || result.FixturePanicked != 0 || !strings.Contains(out.String(), "AccessDenied") {
+			t.Fatalf("expected a failed setup PUT and clean teardown, got %s\n%s", result, &out)
+		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(created) != 1 || len(removed) != 1 || created[0] != removed[0] {
+	if len(created) != 2 || !slices.Equal(created, removed) {
 		t.Fatalf("created %v, removed %v", created, removed)
 	}
 }
@@ -194,9 +199,9 @@ type cleanupBucket struct {
 	denyAbort   bool
 	denyRemoval bool
 
-	previous []string
-	lists    int
-	removals int
+	snapshots [][]string
+	lists     int
+	removals  int
 }
 
 func (b *cleanupBucket) serveHTTP(t *testing.T, w http.ResponseWriter, r *http.Request) {
@@ -225,16 +230,17 @@ func (b *cleanupBucket) serveHTTP(t *testing.T, w http.ResponseWriter, r *http.R
 			return
 		}
 		keys := b.keys
-		if b.previous != nil && b.stalePages > 0 {
-			keys = b.previous
-			b.stalePages--
-		} else {
-			b.previous = slices.Clone(keys)
-		}
-		fmt.Fprintf(w, "<ListBucketResult><IsTruncated>%t</IsTruncated>", len(keys) > 2)
-		if len(keys) > 2 {
+		truncated := len(keys) > 2
+		// Once only the tail remains, replay earlier listings in rotation.
+		if truncated {
 			keys = keys[:2]
+			b.snapshots = append(b.snapshots, slices.Clone(keys))
+		} else if len(b.snapshots) > 0 && b.stalePages > 0 {
+			keys = b.snapshots[(b.lists-1)%len(b.snapshots)]
+			truncated = true
+			b.stalePages--
 		}
+		fmt.Fprintf(w, "<ListBucketResult><IsTruncated>%t</IsTruncated>", truncated)
 		for _, key := range keys {
 			fmt.Fprintf(w, "<Contents><Key>%s</Key><Size>1</Size></Contents>", key)
 		}
@@ -261,6 +267,8 @@ func (b *cleanupBucket) serveHTTP(t *testing.T, w http.ResponseWriter, r *http.R
 			}
 			if i := slices.Index(b.keys, key); i >= 0 {
 				b.keys = slices.Delete(b.keys, i, i+1)
+			} else {
+				t.Errorf("repeated delete for %q", key)
 			}
 			fmt.Fprintf(w, "<Deleted><Key>%s</Key></Deleted>", key)
 		}
@@ -297,6 +305,9 @@ func TestCleanupBucket(t *testing.T) {
 		{"retry batch delete and abort upload", cleanupBucket{keys: []string{"first"}, missingOnce: true, pending: true}, "", 1},
 		{"one stale page", cleanupBucket{keys: []string{"first", "second", "tail"}, stalePages: 1}, "", 1},
 		{"permanently stale", cleanupBucket{keys: []string{"first", "second", "tail"}, stalePages: 10}, "no progress", 0},
+		{"cycling stale pages", cleanupBucket{keys: []string{"a", "b", "c", "d", "tail"}, stalePages: 10}, "no progress", 0},
+		{"progress after stale pages", cleanupBucket{keys: []string{"a", "b", "c", "d", "tail"}, stalePages: 2}, "", 1},
+		{"many fresh pages", cleanupBucket{keys: []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "tail"}}, "", 1},
 		{"partial delete", cleanupBucket{keys: []string{"first", "locked"}}, "AccessDenied", 0},
 		{"listing denied", cleanupBucket{listStatus: http.StatusForbidden}, "", 1},
 		{"listing unsupported", cleanupBucket{listStatus: http.StatusNotImplemented}, "", 1},

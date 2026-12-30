@@ -631,7 +631,7 @@ func (b *streamTestBackend) MultipartBlobCommit(p *MultipartBlobCommitInput) (*M
 
 func (s *GoofysTest) TestMultiStreamMem100M(t *C) {
 	streams := []string{"stream1", "stream2", "stream3", "stream4", "stream5"}
-	inodes, fhs := s.writeStreams(t, streams, 100)
+	inodes, fhs := s.writeStreams(t, streams, 100, t.Errorf)
 	for _, fh := range fhs {
 		fh.Release()
 	}
@@ -641,12 +641,12 @@ func (s *GoofysTest) TestMultiStreamMem100M(t *C) {
 	}
 }
 
-func (s *GoofysTest) writeStreams(t *C, streams []string, sizeMB int) ([]*Inode, []*FileHandle) {
+func (s *GoofysTest) writeStreams(t *C, streams []string, sizeMB int, errorf func(string, ...any)) ([]*Inode, []*FileHandle) {
 	inodes := make([]*Inode, len(streams))
 	fhs := make([]*FileHandle, len(streams))
 
 	root := s.getRoot(t)
-	cloud := &streamTestBackend{StorageBackend: root.dir.cloud, errorf: t.Errorf}
+	cloud := &streamTestBackend{StorageBackend: root.dir.cloud, errorf: errorf}
 	root.dir.cloud = cloud
 
 	for i, filename := range streams {

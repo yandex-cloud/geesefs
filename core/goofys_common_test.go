@@ -28,7 +28,6 @@ import (
 	"net/http"
 	"os"
 	"os/user"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -316,7 +315,7 @@ func (s *GoofysTest) deleteBucket(cloud StorageBackend) error {
 func (s *GoofysTest) emptyBucket(cloud StorageBackend) error {
 	backend := cloud.Delegate()
 	var azureKeys []string
-	var previous []string
+	seen := make(map[string]struct{})
 	stalePages := 0
 	param := &ListBlobsInput{}
 	for {
@@ -331,21 +330,24 @@ func (s *GoofysTest) emptyBucket(cloud StorageBackend) error {
 		if len(resp.Items) == 0 {
 			break
 		}
-		keys := make([]string, len(resp.Items))
-		for i, o := range resp.Items {
-			keys[i] = *o.Key
+		// Different stale listings can alternate. Only a new key counts as progress.
+		keys := make([]string, 0, len(resp.Items))
+		for _, o := range resp.Items {
+			key := *o.Key
+			if _, ok := seen[key]; !ok {
+				seen[key] = struct{}{}
+				keys = append(keys, key)
+			}
 		}
-		if slices.Equal(keys, previous) {
-			// A list may still show the last deleted batch. Wait before listing again.
+		if len(keys) == 0 {
 			if stalePages >= 3 {
-				return fmt.Errorf("deleting objects made no progress, first key %q", keys[0])
+				return fmt.Errorf("deleting objects made no progress, first key %q", *resp.Items[0].Key)
 			}
 			time.Sleep(50 * time.Millisecond << stalePages)
 			stalePages++
 			continue
 		}
 		stalePages = 0
-		previous = keys
 		switch b := backend.(type) {
 		case *ADLv2, *AZBlob:
 			// Azure requires children to be deleted before their parents.
