@@ -563,6 +563,67 @@ func (s *GoofysTest) TestWriteLargeTruncateMem20M(t *C) {
 	t.Assert(resp.Size, Equals, uint64(100*1024*1024))
 }
 
+func (s *GoofysTest) TestReadAheadDuringMultipartUpload(t *C) {
+	if _, ok := s.cloud.Delegate().(*S3Backend); !ok {
+		t.Skip("only for S3")
+	}
+	const part = 5 * 1024 * 1024
+	const block = 16 * 1024
+	const name = "read-ahead.bin"
+	root := s.getRoot(t)
+	backend := root.dir.cloud
+	var commits int32
+	cloud := &TestBackend{StorageBackend: backend}
+	cloud.MultipartBlobCommitFunc = func(param *MultipartBlobCommitInput) (*MultipartBlobCommitOutput, error) {
+		atomic.AddInt32(&commits, 1)
+		return backend.MultipartBlobCommit(param)
+	}
+	root.dir.cloud = cloud
+
+	// Keep a dirty tail so the upload remains open. Evict the middle part
+	// explicitly to avoid depending on the host's memory pressure.
+	fh := s.testCreateAndWrite(t, name, 2*part+block, part, true)
+	defer fh.Release()
+	inode := fh.inode
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		inode.mu.Lock()
+		buf := inode.buffers.Get(2 * part)
+		if buf != nil && buf.state == BUF_FLUSHED_FULL {
+			allocated, _ := inode.buffers.EvictFromMemory(buf)
+			inode.mu.Unlock()
+			s.fs.bufferPool.Use(allocated, true)
+			break
+		}
+		inode.mu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("middle part was not uploaded")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	replacement := filledBuf(block, 219)
+	t.Assert(fh.WriteFile(part, replacement, true), IsNil)
+	data, n, err := fh.ReadFile(part, block)
+	t.Assert(err, IsNil)
+	t.Assert(n, Equals, block)
+	t.Assert(bytes.Equal(bytes.Join(data, nil), replacement), Equals, true)
+	t.Assert(atomic.LoadInt32(&commits), Equals, int32(0))
+
+	t.Assert(inode.SyncFile(), IsNil)
+	t.Assert(atomic.LoadInt32(&commits) > 0, Equals, true)
+	obj, err := backend.GetBlob(&GetBlobInput{Key: name})
+	t.Assert(err, IsNil)
+	defer obj.Body.Close()
+	got, err := io.ReadAll(obj.Body)
+	t.Assert(err, IsNil)
+	want := make([]byte, 2*part+block)
+	_, err = io.ReadFull(&SeqReader{}, want)
+	t.Assert(err, IsNil)
+	copy(want[part:], replacement)
+	t.Assert(bytes.Equal(got, want), Equals, true)
+}
+
 func (s *GoofysTest) TestEvictedRMWMem20M(t *C) {
 	fileName := "testRMW"
 
