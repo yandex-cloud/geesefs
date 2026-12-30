@@ -25,9 +25,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/user"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -315,7 +315,8 @@ func (s *GoofysTest) deleteBucket(cloud StorageBackend) error {
 func (s *GoofysTest) emptyBucket(cloud StorageBackend) error {
 	backend := cloud.Delegate()
 	var azureKeys []string
-	var previous []string
+	seen := make(map[string]struct{})
+	stalePages := 0
 	param := &ListBlobsInput{}
 	for {
 		resp, err := cloud.ListBlobs(param)
@@ -329,14 +330,24 @@ func (s *GoofysTest) emptyBucket(cloud StorageBackend) error {
 		if len(resp.Items) == 0 {
 			break
 		}
-		keys := make([]string, len(resp.Items))
-		for i, o := range resp.Items {
-			keys[i] = *o.Key
+		// Different stale listings can alternate. Only a new key counts as progress.
+		keys := make([]string, 0, len(resp.Items))
+		for _, o := range resp.Items {
+			key := *o.Key
+			if _, ok := seen[key]; !ok {
+				seen[key] = struct{}{}
+				keys = append(keys, key)
+			}
 		}
-		if slices.Equal(keys, previous) {
-			return fmt.Errorf("deleting objects made no progress, first key %q", keys[0])
+		if len(keys) == 0 {
+			if stalePages >= 3 {
+				return fmt.Errorf("deleting objects made no progress, first key %q", *resp.Items[0].Key)
+			}
+			time.Sleep(50 * time.Millisecond << stalePages)
+			stalePages++
+			continue
 		}
-		previous = keys
+		stalePages = 0
 		switch b := backend.(type) {
 		case *ADLv2, *AZBlob:
 			// Azure requires children to be deleted before their parents.
@@ -394,6 +405,11 @@ func abortTestUploads(backend *S3Backend) error {
 	for {
 		page, err := backend.ListMultipartUploads(input)
 		if err != nil {
+			// Some endpoints allow deleting a bucket without listing its uploads.
+			if e, ok := err.(awserr.RequestFailure); ok && (e.StatusCode() == http.StatusForbidden || e.StatusCode() == http.StatusNotImplemented) {
+				log.Warnf("Cannot list uploads in %s, trying to remove the bucket: %v", backend.bucket, err)
+				return nil
+			}
 			return err
 		}
 		for _, upload := range page.Uploads {

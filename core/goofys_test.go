@@ -631,11 +631,22 @@ func (b *streamTestBackend) MultipartBlobCommit(p *MultipartBlobCommitInput) (*M
 
 func (s *GoofysTest) TestMultiStreamMem100M(t *C) {
 	streams := []string{"stream1", "stream2", "stream3", "stream4", "stream5"}
+	inodes, fhs := s.writeStreams(t, streams, 100, t.Errorf)
+	for _, fh := range fhs {
+		fh.Release()
+	}
+	for _, in := range inodes {
+		err := in.SyncFile()
+		t.Assert(err, IsNil)
+	}
+}
+
+func (s *GoofysTest) writeStreams(t *C, streams []string, sizeMB int, errorf func(string, ...any)) ([]*Inode, []*FileHandle) {
 	inodes := make([]*Inode, len(streams))
 	fhs := make([]*FileHandle, len(streams))
 
 	root := s.getRoot(t)
-	cloud := &streamTestBackend{StorageBackend: root.dir.cloud, errorf: t.Errorf}
+	cloud := &streamTestBackend{StorageBackend: root.dir.cloud, errorf: errorf}
 	root.dir.cloud = cloud
 
 	for i, filename := range streams {
@@ -648,7 +659,7 @@ func (s *GoofysTest) TestMultiStreamMem100M(t *C) {
 		inodes[i] = in
 		fhs[i] = fh
 
-		err = in.SetAttributes(PUInt64(50*1048576), nil, nil, nil, nil)
+		err = in.SetAttributes(PUInt64(uint64(sizeMB/2)*1048576), nil, nil, nil, nil)
 		t.Assert(err, IsNil)
 	}
 
@@ -657,7 +668,7 @@ func (s *GoofysTest) TestMultiStreamMem100M(t *C) {
 	for i := 0; i < len(buf); i++ {
 		buf[i] = byte(i)
 	}
-	for i := 0; i < 100; i++ {
+	for i := 0; i < sizeMB; i++ {
 		for _, fh := range fhs {
 			err := fh.WriteFile(int64(i*len(buf)), buf, true)
 			t.Assert(err, IsNil)
@@ -665,14 +676,7 @@ func (s *GoofysTest) TestMultiStreamMem100M(t *C) {
 	}
 
 	cloud.writesDone.Store(true)
-	for _, fh := range fhs {
-		fh.Release()
-	}
-	fhs = nil
-	for _, in := range inodes {
-		err := in.SyncFile()
-		t.Assert(err, IsNil)
-	}
+	return inodes, fhs
 }
 
 func (s *GoofysTest) TestMultipartOverwrite(t *C) {
