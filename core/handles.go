@@ -316,12 +316,16 @@ func (inode *Inode) InflateAttributes() (attr fuseops.InodeAttributes) {
 	if mtime.IsZero() {
 		mtime = inode.fs.rootAttrs.Mtime
 	}
+	ctime := inode.Attributes.Ctime
+	if ctime.IsZero() {
+		ctime = inode.fs.rootAttrs.Ctime
+	}
 
 	attr = fuseops.InodeAttributes{
 		Size:   inode.Attributes.Size,
-		Atime:  inode.Attributes.Ctime,
+		Atime:  ctime,
 		Mtime:  mtime,
-		Ctime:  inode.Attributes.Ctime,
+		Ctime:  ctime,
 		Crtime: mtime,
 		Uid:    inode.Attributes.Uid,
 		Gid:    inode.Attributes.Gid,

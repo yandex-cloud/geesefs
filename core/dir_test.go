@@ -1,6 +1,8 @@
 package core
 
 import (
+	"time"
+
 	. "gopkg.in/check.v1"
 
 	"github.com/yandex-cloud/geesefs/core/cfg"
@@ -188,4 +190,27 @@ func (s *DirTest) TestIntelligentListCut(t *C) {
 	t.Assert(len(resp.Prefixes), Equals, 3)
 	t.Assert(err, IsNil)
 	t.Assert(listCalled, Equals, 1)
+}
+
+func (s *DirTest) TestInflateAttributesWithoutTimes(t *C) {
+	now := time.Now()
+	fs := &Goofys{
+		flags:     &cfg.FlagStorage{},
+		rootAttrs: InodeAttributes{Ctime: now, Mtime: now},
+	}
+
+	// Directories known only by a common prefix have no timestamps
+	inode := NewInode(fs, nil, "dir")
+	inode.ToDir()
+	attr := inode.InflateAttributes()
+	t.Assert(attr.Atime, Equals, now)
+	t.Assert(attr.Mtime, Equals, now)
+	t.Assert(attr.Ctime, Equals, now)
+
+	// Existing timestamps are kept
+	ctime := now.Add(-time.Hour)
+	inode.Attributes.Ctime = ctime
+	attr = inode.InflateAttributes()
+	t.Assert(attr.Atime, Equals, ctime)
+	t.Assert(attr.Ctime, Equals, ctime)
 }
