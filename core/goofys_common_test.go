@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/user"
 	"slices"
@@ -316,6 +317,7 @@ func (s *GoofysTest) emptyBucket(cloud StorageBackend) error {
 	backend := cloud.Delegate()
 	var azureKeys []string
 	var previous []string
+	stalePages := 0
 	param := &ListBlobsInput{}
 	for {
 		resp, err := cloud.ListBlobs(param)
@@ -334,8 +336,15 @@ func (s *GoofysTest) emptyBucket(cloud StorageBackend) error {
 			keys[i] = *o.Key
 		}
 		if slices.Equal(keys, previous) {
-			return fmt.Errorf("deleting objects made no progress, first key %q", keys[0])
+			// A list may still show the last deleted batch. Wait before listing again.
+			if stalePages >= 3 {
+				return fmt.Errorf("deleting objects made no progress, first key %q", keys[0])
+			}
+			time.Sleep(50 * time.Millisecond << stalePages)
+			stalePages++
+			continue
 		}
+		stalePages = 0
 		previous = keys
 		switch b := backend.(type) {
 		case *ADLv2, *AZBlob:
@@ -394,6 +403,11 @@ func abortTestUploads(backend *S3Backend) error {
 	for {
 		page, err := backend.ListMultipartUploads(input)
 		if err != nil {
+			// Some endpoints allow deleting a bucket without listing its uploads.
+			if e, ok := err.(awserr.RequestFailure); ok && (e.StatusCode() == http.StatusForbidden || e.StatusCode() == http.StatusNotImplemented) {
+				log.Warnf("Cannot list uploads in %s, trying to remove the bucket: %v", backend.bucket, err)
+				return nil
+			}
 			return err
 		}
 		for _, upload := range page.Uploads {
