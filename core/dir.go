@@ -248,16 +248,21 @@ func (parent *Inode) listObjectsSlurp(inode *Inode, startAfter string, sealEnd b
 
 	_, key := inode.cloud()
 	var startWith *string
+	listPrefix := prefix
+	gapStart := startAfter
+	ownPrefix := false
 	if startAfter != "" {
 		startWith = &startAfter
 	} else if key != "" {
-		startWith = PString(key + "/")
+		listPrefix = key + "/"
+		gapStart = listPrefix
+		ownPrefix = true
 	}
 
 	myList := parent.fs.addInflightListing()
 
 	params := &ListBlobsInput{
-		Prefix:     &prefix,
+		Prefix:     &listPrefix,
 		StartAfter: startWith,
 	}
 	resp, err := RetryListBlobs(parent.fs.flags, cloud, params)
@@ -326,7 +331,11 @@ func (parent *Inode) listObjectsSlurp(inode *Inode, startAfter string, sealEnd b
 	}
 
 	// Remember this range as already loaded
-	parent.dir.markGapLoaded(NilStr(startWith), nextStartAfter)
+	gapEnd := nextStartAfter
+	if ownPrefix && !resp.IsTruncated {
+		gapEnd = key + "0"
+	}
+	parent.dir.markGapLoaded(gapStart, gapEnd)
 
 	if lock {
 		parent.mu.Unlock()

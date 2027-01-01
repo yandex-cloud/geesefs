@@ -27,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -630,6 +631,29 @@ func (s *GoofysTest) TestSlurpLookupNoCloud(t *C) {
 	t.Assert(err, IsNil)
 }
 
+func listOwnPrefixAsStartAfter(list func(*ListBlobsInput) (*ListBlobsOutput, error)) func(*ListBlobsInput) (*ListBlobsOutput, error) {
+	return func(param *ListBlobsInput) (*ListBlobsOutput, error) {
+		prefix := NilStr(param.Prefix)
+		if prefix == "" || NilStr(param.Delimiter) != "" || NilStr(param.StartAfter) != "" {
+			return list(param)
+		}
+		out, err := list(&ListBlobsInput{Prefix: PString(""), StartAfter: &prefix})
+		if err != nil {
+			return nil, err
+		}
+		var items []BlobItemOutput
+		for _, item := range out.Items {
+			if strings.HasPrefix(*item.Key, prefix) {
+				items = append(items, item)
+			}
+		}
+		return &ListBlobsOutput{
+			IsTruncated: out.IsTruncated && len(items) == len(out.Items),
+			Items:       items,
+		}, nil
+	}
+}
+
 // Case # 1 - check that a directory longer than eviction limit is listed correctly
 // Case # 2 - check that it is listed correctly in 2 parallel threads
 func (s *GoofysTest) TestListParallelExpireNoCloud(t *C) {
@@ -689,6 +713,7 @@ func (s *GoofysTest) TestListParallelExpireNoCloud(t *C) {
 			return nil, syscall.ENOSYS
 		},
 	}
+	backend.ListBlobsFunc = listOwnPrefixAsStartAfter(backend.ListBlobsFunc)
 	s.cloud = backend
 	s.fs, err = newGoofys(context.Background(), "test", flags, func(string, *cfg.FlagStorage) (StorageBackend, error) {
 		return backend, nil
@@ -795,6 +820,7 @@ func (s *GoofysTest) TestListSlurpExpireNoCloud(t *C) {
 			return nil, syscall.ENOSYS
 		},
 	}
+	backend.ListBlobsFunc = listOwnPrefixAsStartAfter(backend.ListBlobsFunc)
 	s.cloud = backend
 	s.fs, err = newGoofys(context.Background(), "test", flags, func(string, *cfg.FlagStorage) (StorageBackend, error) {
 		return backend, nil
