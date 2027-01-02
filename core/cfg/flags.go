@@ -273,10 +273,10 @@ MISC OPTIONS:
 			Usage: "Do not expire multipart uploads older than --multipart-age on start",
 		},
 
-		cli.StringFlag{
+		cli.DurationFlag{
 			Name:  "multipart-age",
 			Usage: "Multipart uploads older than this value will be deleted on start",
-			Value: "48h",
+			Value: 48 * time.Hour,
 		},
 
 		cli.IntFlag{
