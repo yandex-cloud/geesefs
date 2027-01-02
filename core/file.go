@@ -16,6 +16,7 @@
 package core
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -203,8 +204,16 @@ func (fh *FileHandle) WriteFile(offset int64, data []byte, copyData bool) (err e
 	fh.inode.Attributes.Ctime = fh.inode.Attributes.Mtime
 	if fh.inode.fs.flags.EnableMtime && fh.inode.userMetadata != nil &&
 		fh.inode.userMetadata[fh.inode.fs.flags.MtimeAttr] != nil {
-		delete(fh.inode.userMetadata, fh.inode.fs.flags.MtimeAttr)
-		fh.inode.userMetadataDirty = 2
+		if fh.inode.fs.flags.UsePatch {
+			mtime := []byte(fmt.Sprintf("%d", fh.inode.Attributes.Mtime.Unix()))
+			if !bytes.Equal(fh.inode.userMetadata[fh.inode.fs.flags.MtimeAttr], mtime) {
+				fh.inode.userMetadata[fh.inode.fs.flags.MtimeAttr] = mtime
+				fh.inode.userMetadataDirty = 2
+			}
+		} else {
+			delete(fh.inode.userMetadata, fh.inode.fs.flags.MtimeAttr)
+			fh.inode.userMetadataDirty = 2
+		}
 	}
 
 	fh.inode.mu.Unlock()
